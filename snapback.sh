@@ -19,16 +19,20 @@
 #                 ownership, ACLs and xattrs, then exit
 #   --prune-only  apply retention without taking a snapshot
 #
-# Requires bash >= 4.4, rsync >= 3.1, util-linux (flock), coreutils.
+# Runs on Linux and OpenBSD. Requires bash >= 4.4, rsync >= 3.1 (the
+# samba.org rsync, not openrsync), perl, and timeout(1).
 
 set -Eeuo pipefail
+
+# cron's default PATH may lack these (OpenBSD packages live in /usr/local).
+PATH=$PATH:/usr/local/bin:/usr/local/sbin:/usr/bin:/usr/sbin:/bin:/sbin
 
 # ---------------------------------------------------------------------------
 # Defaults - override in the config file rather than editing here.
 # ---------------------------------------------------------------------------
-SOURCES=( /home /etc /usr/local )      # absolute paths
+SOURCES=( /home /etc )                 # absolute paths
 MOUNT_POINT=/mnt/backup                # the NFS mount point
-BACKUP_ROOT=/mnt/backup/snapshots      # snapshot directory (on the mount)
+BACKUP_ROOT=/mnt/backup/snapshots      # this host's snapshot directory
 REQUIRED_FSTYPE=nfs                    # prefix match (nfs, nfs4); "" = skip
 MARKER_FILE=.snapback-target           # must exist in BACKUP_ROOT; "" = skip
 EXCLUDE_FILE=/etc/snapback.exclude     # rsync filter patterns; optional
@@ -36,8 +40,9 @@ KEEP_DAILY=7
 KEEP_WEEKLY=4
 KEEP_MONTHLY=12
 LOG_FILE=/var/log/snapback.log         # "" = stderr only
-LOCK_FILE=/run/lock/snapback.lock      # keep this on a local filesystem
+LOCK_FILE=/var/run/snapback.lock       # keep this on a local filesystem
 MOUNT_TIMEOUT=15                       # seconds; guards against a hung server
+RSYNC=rsync                            # e.g. /usr/local/bin/rsync on OpenBSD
 RSYNC_OPTS=( -aH --numeric-ids --relative --delete --delete-excluded --stats )
                                        # add -A to also copy POSIX ACLs
                                        # add -X for extra attributes (if NFS supports it)
@@ -51,7 +56,7 @@ CONFIG_GIVEN=0
 DRY_RUN=0
 MODE=backup
 
-usage() { sed -n '3,/^$/{s/^# \{0,1\}//p}' "$0"; }
+usage() { sed -n '3,/^$/{s/^# \{0,1\}//p;}' "$0"; }
 
 while (($#)); do
     case $1 in
@@ -84,26 +89,43 @@ log() {
 die() { log "ERROR: $*"; exit 1; }
 trap 'log "ERROR: command failed (line $LINENO): $BASH_COMMAND"' ERR
 
-SNAP_RE='[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{6}'
+# The few commands that differ between GNU/Linux and BSD.
+case $(uname -s) in
+    Linux) iso_week() { date -d "$1" +%G-W%V; } ;;
+    *)     iso_week() { date -j -f %Y-%m-%d +%G-W%V "$1"; } ;;   # BSD
+esac
 
-list_snapshots() {   # completed snapshots, oldest first
-    find "$BACKUP_ROOT" -mindepth 1 -maxdepth 1 -type d \
-         -regextype posix-extended -regex ".*/$SNAP_RE" -printf '%f\n' | sort
+# Filesystem type mounted exactly at $1, or "" if nothing is. Parses the
+# output of mount(8), whose "SRC on DIR type FSTYPE (...)" format is the
+# same on Linux and OpenBSD and which does not touch the NFS server.
+mount_fstype() {
+    mount | awk -v key=" on $1 type " '
+        { i = index($0, key)
+          if (i) { split(substr($0, i + length(key)), a, " "); t = a[1] } }
+        END { print t }'
+}
+
+# Completed snapshots, oldest first.
+list_snapshots() {
+    local d
+    for d in "$BACKUP_ROOT"/[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]_[0-9][0-9][0-9][0-9][0-9][0-9]; do
+        if [[ -d $d && ! -L $d ]]; then
+            printf '%s\n' "${d##*/}"
+        fi
+    done | LC_ALL=C sort
 }
 
 # ---------------------------------------------------------------------------
 # Safety: the NFS share must be mounted, responsive, and the right one.
-# /proc/self/mounts is read first because touching a dead hard-mounted NFS
-# path can block indefinitely.
 # ---------------------------------------------------------------------------
 check_mount() {
     local fstype
-    fstype=$(awk -v mp="$MOUNT_POINT" '$2 == mp { t = $3 } END { print t }' /proc/self/mounts)
+    fstype=$(mount_fstype "$MOUNT_POINT")
     [[ -n $fstype ]] || die "$MOUNT_POINT is not mounted; not running"
     if [[ -n $REQUIRED_FSTYPE && $fstype != "$REQUIRED_FSTYPE"* ]]; then
         die "$MOUNT_POINT is $fstype, expected $REQUIRED_FSTYPE; not running"
     fi
-    timeout -k 5 "$MOUNT_TIMEOUT" stat -t "$BACKUP_ROOT" >/dev/null 2>&1 \
+    timeout -k 5 "$MOUNT_TIMEOUT" ls -d "$BACKUP_ROOT" >/dev/null 2>&1 \
         || die "$BACKUP_ROOT missing or not responding within ${MOUNT_TIMEOUT}s"
     [[ -d $BACKUP_ROOT ]] || die "$BACKUP_ROOT is not a directory"
     if [[ -n $MARKER_FILE && ! -e $BACKUP_ROOT/$MARKER_FILE ]]; then
@@ -119,6 +141,7 @@ check_sources() {
         [[ $s == /* ]] || die "source must be an absolute path: $s"
         [[ -e $s ]]    || die "source does not exist: $s"
     done
+    command -v "$RSYNC" >/dev/null || die "rsync not found: $RSYNC"
 }
 
 # ---------------------------------------------------------------------------
@@ -151,10 +174,11 @@ check_target() {
     fi
 
     if ((EUID == 0)); then
-        if chown 54321:54321 "$f" 2>/dev/null && [[ $(stat -c %u "$f") == 54321 ]]; then
+        if chown 54321:54321 "$f" 2>/dev/null \
+           && [[ $(ls -ln "$f" | awk '{ print $3 }') == 54321 ]]; then
             report "ownership" "ok"
         else
-            report "ownership" "FAILED - export likely has root_squash"; fails=$((fails + 1))
+            report "ownership" "FAILED - export likely maps root to nobody"; fails=$((fails + 1))
         fi
     else
         report "ownership" "skipped (not root; run as root to preserve owners)"
@@ -223,8 +247,8 @@ do_backup() {
     ((DRY_RUN)) && dry=( --dry-run --itemize-changes )
 
     rc=0
-    rsync "${RSYNC_OPTS[@]}" "${RSYNC_EXTRA[@]}" "${excl[@]}" "${link[@]}" \
-          "${dry[@]}" "${SOURCES[@]}" "$work/" > >(tee -a "$LOG_FILE") 2>&1 \
+    "$RSYNC" "${RSYNC_OPTS[@]}" "${RSYNC_EXTRA[@]}" "${excl[@]}" "${link[@]}" \
+             "${dry[@]}" "${SOURCES[@]}" "$work/" > >(tee -a "$LOG_FILE") 2>&1 \
         || rc=$?
 
     case $rc in
@@ -263,7 +287,7 @@ prune() {
         s=${snaps[i]}
         day=${s:0:10}
         month=${s:0:7}
-        week=$(date -d "$day" +%G-W%V)
+        week=$(iso_week "$day")
         if ((nd < KEEP_DAILY)) && [[ $day != "$last_d" ]]; then
             keep[$s]=1; last_d=$day; nd=$((nd + 1))
         fi
@@ -291,8 +315,17 @@ prune() {
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
-exec 9>"$LOCK_FILE" || die "cannot open lock file $LOCK_FILE"
-flock -n 9 || die "another snapback run is in progress"
+
+# Hold an flock(2) lock on fd 9 for the life of the script (and of rsync,
+# which inherits it). perl takes the lock on the shell's open file; the lock
+# stays after perl exits because the shell still has the file open, and the
+# kernel releases it when the script and its children have all exited.
+exec 9>>"$LOCK_FILE" || die "cannot open lock file $LOCK_FILE"
+perl -MFcntl=:flock -e 'open(my $fh, ">&=", 9) or exit 2;
+                        flock($fh, LOCK_EX | LOCK_NB) or exit 1' || {
+    [[ $? == 1 ]] && die "another snapback run is in progress"
+    die "cannot lock $LOCK_FILE"
+}
 
 check_mount
 
@@ -302,8 +335,11 @@ fi
 
 # Finish deletions interrupted by an earlier run.
 if ((!DRY_RUN)); then
-    find "$BACKUP_ROOT" -mindepth 1 -maxdepth 1 -type d -name '.trash-*' \
-         -exec rm -rf -- {} +
+    for d in "$BACKUP_ROOT"/.trash-*; do
+        if [[ -d $d && ! -L $d ]]; then
+            rm -rf -- "$d"
+        fi
+    done
 fi
 
 ((EUID == 0)) || log "warning: not running as root; ownership will not be preserved"
