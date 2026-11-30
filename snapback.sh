@@ -26,7 +26,7 @@ set -Eeuo pipefail
 # ---------------------------------------------------------------------------
 # Defaults - override in the config file rather than editing here.
 # ---------------------------------------------------------------------------
-SOURCES=( /home /etc )                 # absolute paths
+SOURCES=( /home /etc /usr/local )      # absolute paths
 MOUNT_POINT=/mnt/backup                # the NFS mount point
 BACKUP_ROOT=/mnt/backup/snapshots      # snapshot directory (on the mount)
 REQUIRED_FSTYPE=nfs                    # prefix match (nfs, nfs4); "" = skip
