@@ -44,8 +44,8 @@ LOCK_FILE=/var/run/snapback.lock       # keep this on a local filesystem
 MOUNT_TIMEOUT=15                       # seconds; guards against a hung server
 RSYNC=rsync                            # e.g. /usr/local/bin/rsync on OpenBSD
 RSYNC_OPTS=( -aH --numeric-ids --relative --delete --delete-excluded --stats )
-                                       # add -A to also copy POSIX ACLs
-                                       # add -X for extra attributes (if NFS supports it)
+                                       # Linux only: add -A for POSIX ACLs,
+                                       # -X for extended attributes
 RSYNC_EXTRA=()                         # e.g. ( --one-file-system )
 
 # ---------------------------------------------------------------------------
