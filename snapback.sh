@@ -38,8 +38,9 @@ KEEP_MONTHLY=12
 LOG_FILE=/var/log/snapback.log         # "" = stderr only
 LOCK_FILE=/run/lock/snapback.lock      # keep this on a local filesystem
 MOUNT_TIMEOUT=15                       # seconds; guards against a hung server
-RSYNC_OPTS=( -aHX --numeric-ids --relative --delete --delete-excluded --stats )
+RSYNC_OPTS=( -aH --numeric-ids --relative --delete --delete-excluded --stats )
                                        # add -A to also copy POSIX ACLs
+                                       # add -X for extra attributes (if NFS supports it)
 RSYNC_EXTRA=()                         # e.g. ( --one-file-system )
 
 # ---------------------------------------------------------------------------
