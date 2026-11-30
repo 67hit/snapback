@@ -1,0 +1,16 @@
+# container image storage (volumes/ is still backed up)
+/home/*/.local/share/containers/storage/overlay*/
+
+# caches and trash, all users
+/home/*/.cache/
+/home/*/.local/share/Trash/
+
+/home/*/.arduino15/
+/home/*/Downloads/
+/home/*/VirtualBox VMs/
+
+# anywhere
+node_modules/
+*.iso
+*.tmp
+
