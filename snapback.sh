@@ -38,7 +38,8 @@ KEEP_MONTHLY=12
 LOG_FILE=/var/log/snapback.log         # "" = stderr only
 LOCK_FILE=/run/lock/snapback.lock      # keep this on a local filesystem
 MOUNT_TIMEOUT=15                       # seconds; guards against a hung server
-RSYNC_OPTS=( -aHAX --numeric-ids --relative --delete --delete-excluded --stats )
+RSYNC_OPTS=( -aHX --numeric-ids --relative --delete --delete-excluded --stats )
+                                       # add -A to also copy POSIX ACLs
 RSYNC_EXTRA=()                         # e.g. ( --one-file-system )
 
 # ---------------------------------------------------------------------------
@@ -122,6 +123,18 @@ check_sources() {
 # ---------------------------------------------------------------------------
 # --check: probe what the destination filesystem supports
 # ---------------------------------------------------------------------------
+
+# True if the rsync options include short flag $1 (alone or bundled, e.g.
+# -aHX) or long option --$2.
+has_rsync_flag() {
+    local o
+    for o in "${RSYNC_OPTS[@]}" "${RSYNC_EXTRA[@]}"; do
+        [[ $o == "--$2" ]] && return 0
+        [[ $o == -[!-]* && $o == *"$1"* ]] && return 0
+    done
+    return 1
+}
+
 check_target() {
     local t f fails=0
     t=$(mktemp -d "$BACKUP_ROOT/.check.XXXXXX")
@@ -146,7 +159,9 @@ check_target() {
         report "ownership" "skipped (not root; run as root to preserve owners)"
     fi
 
-    if command -v setfacl >/dev/null; then
+    if ! has_rsync_flag A acls; then
+        report "POSIX ACLs (-A)" "not used"
+    elif command -v setfacl >/dev/null; then
         if setfacl -m u:54321:r "$f" 2>/dev/null; then
             report "POSIX ACLs (-A)" "ok"
         else
@@ -156,7 +171,9 @@ check_target() {
         report "POSIX ACLs (-A)" "skipped (install the 'acl' package)"
     fi
 
-    if command -v setfattr >/dev/null; then
+    if ! has_rsync_flag X xattrs; then
+        report "user xattrs (-X)" "not used"
+    elif command -v setfattr >/dev/null; then
         if setfattr -n user.snapback -v 1 "$f" 2>/dev/null; then
             report "user xattrs (-X)" "ok"
         else
