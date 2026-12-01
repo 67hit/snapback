@@ -13,11 +13,20 @@
 # successful backup.
 #
 # Usage: snapback.sh [-c CONFIG] [-n] [--check | --prune-only]
+#        snapback.sh [-c CONFIG] --diff [-p PATH] [--raw] [OLD [NEW]]
 #   -c CONFIG     settings file (bash syntax); default /etc/snapback.conf
 #   -n            dry run: show what would be transferred and pruned
 #   --check       test whether the destination supports hard links,
 #                 ownership, ACLs and xattrs, then exit
 #   --prune-only  apply retention without taking a snapshot
+#   --diff        list what changed between two snapshots: the two newest
+#                 by default, or OLD vs the newest, or OLD vs NEW. A
+#                 snapshot can be given by full name, a unique prefix
+#                 (e.g. 2026-11-29) or "latest". Each line is marked
+#                 A added, M modified, P permissions/owner only, D deleted.
+#   -p PATH       with --diff: compare only PATH, as stored in the
+#                 snapshots (e.g. /home/alice/Documents)
+#   --raw         with --diff: show rsync's itemized output instead
 #
 # Runs on Linux and OpenBSD. Requires bash >= 4.4, rsync >= 3.1 (the
 # samba.org rsync, not openrsync), perl, and timeout(1).
@@ -55,6 +64,11 @@ CONFIG=/etc/snapback.conf
 CONFIG_GIVEN=0
 DRY_RUN=0
 MODE=backup
+DIFF_RAW=0
+DIFF_PATH=""
+DIFF_FILTERS=()
+DIFF_TMP=""
+ARGS=()
 
 usage() { sed -n '3,/^$/{s/^# \{0,1\}//p;}' "$0"; }
 
@@ -64,10 +78,21 @@ while (($#)); do
         -n|--dry-run) DRY_RUN=1; shift ;;
         --check)      MODE=check; shift ;;
         --prune-only) MODE=prune; shift ;;
+        --diff)       MODE=diff; shift ;;
+        -p|--path)    DIFF_PATH=${2:?-p needs a path}; shift 2 ;;
+        --raw)        DIFF_RAW=1; shift ;;
         -h|--help)    usage; exit 0 ;;
-        *)            echo "unknown option: $1" >&2; usage >&2; exit 2 ;;
+        -*)           echo "unknown option: $1" >&2; usage >&2; exit 2 ;;
+        *)            ARGS+=( "$1" ); shift ;;
     esac
 done
+
+if [[ $MODE != diff ]] && { ((${#ARGS[@]})) || ((DIFF_RAW)) || [[ -n $DIFF_PATH ]]; }; then
+    echo "snapshot names, -p and --raw are only valid with --diff" >&2; exit 2
+fi
+if ((${#ARGS[@]} > 2)); then
+    echo "--diff takes at most two snapshots" >&2; exit 2
+fi
 
 if [[ -f $CONFIG ]]; then
     # shellcheck source=/dev/null
@@ -313,8 +338,136 @@ prune() {
 }
 
 # ---------------------------------------------------------------------------
+# --diff: compare two snapshots with an rsync dry run (newer -> older), so
+# nothing is ever written. Without --dry-run, rsync would modify the older
+# snapshot, and attribute changes would reach every snapshot sharing the
+# hard-linked files - hence a built-in mode instead of a hand-typed command.
+# ---------------------------------------------------------------------------
+
+# Snapshot name from a full name, a path to it, a unique prefix, or "latest".
+resolve_snapshot() {
+    local name=${1%/} s
+    local -a all match=()
+    name=${name##*/}
+    mapfile -t all < <(list_snapshots)
+    if [[ $name == latest ]]; then
+        if ((${#all[@]})); then match=( "${all[-1]}" ); fi
+    else
+        for s in "${all[@]}"; do
+            if [[ $s == "$name"* ]]; then match+=( "$s" ); fi
+        done
+    fi
+    case ${#match[@]} in
+        1) printf '%s\n' "${match[0]}" ;;
+        0) die "no snapshot matches '$1'" ;;
+        *) die "'$1' matches several snapshots: ${match[*]}" ;;
+    esac
+}
+
+# Make rsync wildcard characters in a path component literal.
+glob_escape() {
+    local s=$1
+    s=${s//\*/\\*}; s=${s//\?/\\?}; s=${s//\[/\\[}
+    printf '%s' "$s"
+}
+
+# rsync filters that limit the comparison to one path: include each parent
+# directory, the path itself and everything below it, and exclude the rest.
+# Excluded files are also protected from --delete, so they never show as D.
+path_filters() {
+    local comp acc="" i n
+    local -a raw parts=()
+    IFS=/ read -ra raw <<<"$1"
+    for comp in "${raw[@]}"; do
+        if [[ -n $comp ]]; then parts+=( "$comp" ); fi
+    done
+    n=${#parts[@]}
+    ((n)) || return 0                     # "/" means everything
+    for ((i = 0; i < n - 1; i++)); do
+        acc+=/$(glob_escape "${parts[i]}")
+        DIFF_FILTERS+=( "--include=$acc/" )
+    done
+    acc+=/$(glob_escape "${parts[n-1]}")
+    DIFF_FILTERS+=( "--include=$acc" "--include=$acc/***" "--exclude=*" )
+}
+
+do_diff() {
+    local old new label rc=0
+    local -a snaps
+
+    mapfile -t snaps < <(list_snapshots)
+    case ${#ARGS[@]} in
+        0)  ((${#snaps[@]} >= 2)) || die "need at least two snapshots to compare"
+            old=${snaps[-2]}; new=${snaps[-1]} ;;
+        1)  old=$(resolve_snapshot "${ARGS[0]}") || exit 1
+            new=${snaps[-1]} ;;
+        2)  old=$(resolve_snapshot "${ARGS[0]}") || exit 1
+            new=$(resolve_snapshot "${ARGS[1]}") || exit 1 ;;
+    esac
+    [[ $old != "$new" ]] || die "nothing to compare: both are $old"
+
+    label="$old -> $new"
+    if [[ -n $DIFF_PATH ]]; then
+        [[ $DIFF_PATH == /* ]] || die "-p needs an absolute path as stored in the snapshots"
+        if [[ ! -e $BACKUP_ROOT/$old$DIFF_PATH && ! -L $BACKUP_ROOT/$old$DIFF_PATH &&
+              ! -e $BACKUP_ROOT/$new$DIFF_PATH && ! -L $BACKUP_ROOT/$new$DIFF_PATH ]]; then
+            die "$DIFF_PATH is in neither snapshot"
+        fi
+        path_filters "$DIFF_PATH"
+        label+=" ($DIFF_PATH)"
+    fi
+
+    DIFF_TMP=$(mktemp "${TMPDIR:-/tmp}/snapback-diff.XXXXXXXXXX")
+    trap 'rm -f -- "$DIFF_TMP"' EXIT
+    "$RSYNC" --dry-run --itemize-changes -a --delete --numeric-ids \
+             "${DIFF_FILTERS[@]}" "$BACKUP_ROOT/$new/" "$BACKUP_ROOT/$old/" \
+             >"$DIFF_TMP" || rc=$?
+    ((rc == 0 || rc == 24)) || die "rsync failed (rc $rc)"
+
+    # Output only from here on. If the reader closes the pipe early
+    # (| head, quitting less), that is not an error worth logging.
+    trap - ERR
+    set +e
+
+    echo "Changes $label"
+    if ((DIFF_RAW)); then
+        cat -- "$DIFF_TMP"
+        return 0
+    fi
+
+    # Itemized lines are an 11-character code, a space, then the path:
+    # YXcstpoguax, Y = update type, X = file type, then one column per
+    # attribute ('.' unchanged, '+' new item). Directory time-only changes
+    # are skipped: they happen whenever a directory's contents change.
+    awk '
+        function out(k, p) { print k " /" p; n[k]++ }
+        /^\*deleting / { out("D", substr($0, 13)); next }
+        substr($0, 12, 1) == " " && $0 ~ /^[<>ch.][fdLDS]/ {
+            u = substr($0, 1, 1); t = substr($0, 2, 1)
+            a = substr($0, 3, 9); p = substr($0, 13)
+            if (p == "./") next
+            if (index(a, "+"))                           { out("A", p); next }
+            if (t == "d") { if (substr(a, 4) ~ /[^. ]/) out("P", p); next }
+            if (u != "." || substr(a, 1, 3) ~ /[^. ]/)  { out("M", p); next }
+            if (substr(a, 4) ~ /[^. ]/) out("P", p)
+        }
+        END {
+            printf "%d added, %d modified, %d permissions/owner only, %d deleted\n",
+                   n["A"], n["M"], n["P"], n["D"]
+        }' "$DIFF_TMP"
+}
+
+# ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
+
+# --diff only reads snapshots, so it needs no lock and does no pruning.
+if [[ $MODE == diff ]]; then
+    check_mount
+    command -v "$RSYNC" >/dev/null || die "rsync not found: $RSYNC"
+    do_diff
+    exit 0
+fi
 
 # Hold an flock(2) lock on fd 9 for the life of the script (and of rsync,
 # which inherits it). perl takes the lock on the shell's open file; the lock
