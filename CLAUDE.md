@@ -163,7 +163,7 @@ snapback.sh help
 | Instead of | Use |
 |---|---|
 | `date -d` | `day_info()`, the only check of `uname -s`: GNU `date -d`, BSD `date -j -f %Y-%m-%d '+…' DATE` (format before the date) |
-| `stat -c` | `ls -ln` + awk |
+| `stat -c` | `find -user` |
 | `find -regex/-printf` | bash glob patterns |
 | `/proc/self/mounts` | `mount` output |
 | `flock(1)` | perl |

@@ -228,7 +228,7 @@ check_target() {
 
     if ((EUID == 0)); then
         if chown 54321:54321 "$f" 2>/dev/null \
-           && [[ $(ls -ln "$f" | awk '{ print $3 }') == 54321 ]]; then
+           && [[ -n $(find "$f" -user 54321) ]]; then
             report "ownership" "ok"
         else
             report "ownership" "FAILED - export likely maps root to nobody"; fails=$((fails + 1))
