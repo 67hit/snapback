@@ -12,21 +12,29 @@
 # snapshots. The newest snapshot is always kept. Pruning runs only after a
 # successful backup.
 #
-# Usage: snapback.sh [-c CONFIG] [-n] [--check | --prune-only]
-#        snapback.sh [-c CONFIG] --diff [-p PATH] [--raw] [OLD [NEW]]
-#   -c CONFIG     settings file (bash syntax); default /etc/snapback.conf
-#   -n            dry run: show what would be transferred and pruned
-#   --check       test whether the destination supports hard links,
-#                 ownership, ACLs and xattrs, then exit
-#   --prune-only  apply retention without taking a snapshot
-#   --diff        list what changed between two snapshots: the two newest
-#                 by default, or OLD vs the newest, or OLD vs NEW. A
-#                 snapshot can be given by full name, a unique prefix
-#                 (e.g. 2026-11-29) or "latest". Each line is marked
-#                 A added, M modified, P permissions/owner only, D deleted.
-#   -p PATH       with --diff: compare only PATH, as stored in the
-#                 snapshots (e.g. /home/alice/Documents)
-#   --raw         with --diff: show rsync's itemized output instead
+# Usage: snapback.sh COMMAND [OPTIONS]
+#
+# Commands (the command must come first):
+#   backup [-n]     take a snapshot, then apply retention
+#   prune [-n]      apply retention without taking a snapshot
+#   list            show the snapshots and why retention keeps each one
+#   diff [-p PATH] [--raw] [OLD [NEW]]
+#                   list what changed between two snapshots: the two
+#                   newest by default, or OLD vs the newest, or OLD vs
+#                   NEW. A snapshot can be given by full name, a unique
+#                   prefix (e.g. 2026-11-29) or "latest". Each line is
+#                   marked A added, M modified, P permissions/owner only,
+#                   D deleted.
+#   check           test whether the destination supports hard links,
+#                   ownership, ACLs and xattrs
+#   help            show this text
+#
+# Options:
+#   -c CONFIG       settings file (bash syntax); default /etc/snapback.conf
+#   -n              dry run: show what would be transferred and pruned
+#   -p PATH         diff only PATH, as stored in the snapshots
+#                   (e.g. /home/alice/Documents)
+#   --raw           diff: show rsync's itemized output instead
 #
 # Runs on Linux and OpenBSD. Requires bash >= 4.4, rsync >= 3.1 (the
 # samba.org rsync, not openrsync), perl, and timeout(1).
@@ -63,35 +71,48 @@ RSYNC_EXTRA=()                         # e.g. ( --one-file-system )
 CONFIG=/etc/snapback.conf
 CONFIG_GIVEN=0
 DRY_RUN=0
-MODE=backup
 DIFF_RAW=0
 DIFF_PATH=""
 DIFF_FILTERS=()
 DIFF_TMP=""
 ARGS=()
+CMD_ERROR=""
 
 usage() { sed -n '3,/^$/{s/^# \{0,1\}//p;}' "$0"; }
+bad_arg() { echo "snapback.sh $CMD: $1" >&2; exit 2; }
 
-while (($#)); do
-    case $1 in
-        -c)           CONFIG=${2:?-c needs a file}; CONFIG_GIVEN=1; shift 2 ;;
-        -n|--dry-run) DRY_RUN=1; shift ;;
-        --check)      MODE=check; shift ;;
-        --prune-only) MODE=prune; shift ;;
-        --diff)       MODE=diff; shift ;;
-        -p|--path)    DIFF_PATH=${2:?-p needs a path}; shift 2 ;;
-        --raw)        DIFF_RAW=1; shift ;;
-        -h|--help)    usage; exit 0 ;;
-        -*)           echo "unknown option: $1" >&2; usage >&2; exit 2 ;;
-        *)            ARGS+=( "$1" ); shift ;;
-    esac
-done
+# The command must be the first argument. A missing or unknown command is
+# reported (and logged, once the config is loaded) and nothing is done, so
+# a bare or mistyped invocation can never start a backup.
+CMD=${1:-}
+case $CMD in
+    backup|prune|list|diff|check) shift ;;
+    help|-h|--help)               usage; exit 0 ;;
+    "")                           CMD_ERROR="no command given" ;;
+    *)                            CMD_ERROR="unknown command '$CMD'" ;;
+esac
 
-if [[ $MODE != diff ]] && { ((${#ARGS[@]})) || ((DIFF_RAW)) || [[ -n $DIFF_PATH ]]; }; then
-    echo "snapshot names, -p and --raw are only valid with --diff" >&2; exit 2
-fi
-if ((${#ARGS[@]} > 2)); then
-    echo "--diff takes at most two snapshots" >&2; exit 2
+if [[ -z $CMD_ERROR ]]; then
+    while (($#)); do
+        case $1 in
+            -c) CONFIG=${2:?-c needs a file}; CONFIG_GIVEN=1; shift 2 ;;
+            -n|--dry-run)
+                [[ $CMD == backup || $CMD == prune ]] || bad_arg "-n is not valid here"
+                DRY_RUN=1; shift ;;
+            -p|--path)
+                [[ $CMD == diff ]] || bad_arg "-p is only valid with diff"
+                DIFF_PATH=${2:?-p needs a path}; shift 2 ;;
+            --raw)
+                [[ $CMD == diff ]] || bad_arg "--raw is only valid with diff"
+                DIFF_RAW=1; shift ;;
+            -h|--help) usage; exit 0 ;;
+            -*) bad_arg "unknown option '$1'" ;;
+            *)
+                [[ $CMD == diff ]] || bad_arg "unexpected argument '$1'"
+                ARGS+=( "$1" ); shift ;;
+        esac
+    done
+    ((${#ARGS[@]} <= 2)) || bad_arg "takes at most two snapshots"
 fi
 
 if [[ -f $CONFIG ]]; then
@@ -114,10 +135,17 @@ log() {
 die() { log "ERROR: $*"; exit 1; }
 trap 'log "ERROR: command failed (line $LINENO): $BASH_COMMAND"' ERR
 
-# The few commands that differ between GNU/Linux and BSD.
+if [[ -n $CMD_ERROR ]]; then
+    log "ERROR: $CMD_ERROR; nothing done"
+    echo "usage: snapback.sh {backup|prune|list|diff|check|help} [OPTIONS]" >&2
+    exit 2
+fi
+
+# ISO week and weekday of a YYYY-MM-DD date, e.g. "2026-W48 Sun".
+# date(1) is the one command whose syntax differs between GNU and BSD.
 case $(uname -s) in
-    Linux) iso_week() { date -d "$1" +%G-W%V; } ;;
-    *)     iso_week() { date -j -f %Y-%m-%d +%G-W%V "$1"; } ;;   # BSD
+    Linux) day_info() { date -d "$1" '+%G-W%V %a'; } ;;
+    *)     day_info() { date -j -f %Y-%m-%d '+%G-W%V %a' "$1"; } ;;   # BSD
 esac
 
 # Filesystem type mounted exactly at $1, or "" if nothing is. Parses the
@@ -170,7 +198,7 @@ check_sources() {
 }
 
 # ---------------------------------------------------------------------------
-# --check: probe what the destination filesystem supports
+# check: probe what the destination filesystem supports
 # ---------------------------------------------------------------------------
 
 # True if the rsync options include short flag $1 (alone or bundled, e.g.
@@ -296,36 +324,61 @@ do_backup() {
 # ---------------------------------------------------------------------------
 # Retention
 # ---------------------------------------------------------------------------
-prune() {
-    local -a snaps
-    local -A keep=()
-    local i n s day week month
+SNAPS=()             # completed snapshots, oldest first
+declare -A KEEP_WHY  # snapshot -> reasons it is kept ("daily weekly ...")
+declare -A WEEKDAY   # snapshot -> abbreviated weekday
+
+# Decide which snapshots retention keeps, and why. Used by prune and list.
+plan_retention() {
+    local i n s day week month info
     local nd=0 nw=0 nm=0 last_d="" last_w="" last_m=""
 
-    mapfile -t snaps < <(list_snapshots)
-    n=${#snaps[@]}
+    KEEP_WHY=(); WEEKDAY=()
+    mapfile -t SNAPS < <(list_snapshots)
+    n=${#SNAPS[@]}
     ((n)) || return 0
-    keep[${snaps[n-1]}]=1
 
     # Walk newest -> oldest; the first snapshot seen in a bucket is its newest.
     for ((i = n - 1; i >= 0; i--)); do
-        s=${snaps[i]}
+        s=${SNAPS[i]}
         day=${s:0:10}
         month=${s:0:7}
-        week=$(iso_week "$day")
+        info=$(day_info "$day")
+        week=${info% *}
+        WEEKDAY[$s]=${info#* }
         if ((nd < KEEP_DAILY)) && [[ $day != "$last_d" ]]; then
-            keep[$s]=1; last_d=$day; nd=$((nd + 1))
+            KEEP_WHY[$s]+=" daily"; last_d=$day; nd=$((nd + 1))
         fi
         if ((nw < KEEP_WEEKLY)) && [[ $week != "$last_w" ]]; then
-            keep[$s]=1; last_w=$week; nw=$((nw + 1))
+            KEEP_WHY[$s]+=" weekly"; last_w=$week; nw=$((nw + 1))
         fi
         if ((nm < KEEP_MONTHLY)) && [[ $month != "$last_m" ]]; then
-            keep[$s]=1; last_m=$month; nm=$((nm + 1))
+            KEEP_WHY[$s]+=" monthly"; last_m=$month; nm=$((nm + 1))
         fi
     done
+    KEEP_WHY[${SNAPS[n-1]}]+=" latest"    # the newest is always kept
+}
 
-    for s in "${snaps[@]}"; do
-        [[ -n ${keep[$s]:-} ]] && continue
+list() {
+    local s why
+    plan_retention
+    echo "Snapshots in $BACKUP_ROOT:"
+    for s in "${SNAPS[@]}"; do
+        why=${KEEP_WHY[$s]:-}
+        why=${why# }
+        printf '  %s  %s  %s\n' "$s" "${WEEKDAY[$s]}" "${why:-(pruned at the next run)}"
+    done
+    echo "${#SNAPS[@]} snapshots"
+    if [[ -d $BACKUP_ROOT/.in-progress ]]; then
+        echo "An interrupted backup in .in-progress will be resumed at the next run."
+    fi
+}
+
+prune() {
+    local s
+    plan_retention
+    for s in "${SNAPS[@]}"; do
+        [[ -n ${KEEP_WHY[$s]:-} ]] && continue
         if ((DRY_RUN)); then
             log "would prune $s"
         else
@@ -338,7 +391,7 @@ prune() {
 }
 
 # ---------------------------------------------------------------------------
-# --diff: compare two snapshots with an rsync dry run (newer -> older), so
+# diff: compare two snapshots with an rsync dry run (newer -> older), so
 # nothing is ever written. Without --dry-run, rsync would modify the older
 # snapshot, and attribute changes would reach every snapshot sharing the
 # hard-linked files - hence a built-in mode instead of a hand-typed command.
@@ -461,13 +514,18 @@ do_diff() {
 # Main
 # ---------------------------------------------------------------------------
 
-# --diff only reads snapshots, so it needs no lock and does no pruning.
-if [[ $MODE == diff ]]; then
-    check_mount
-    command -v "$RSYNC" >/dev/null || die "rsync not found: $RSYNC"
-    do_diff
-    exit 0
-fi
+# list and diff only read snapshots, so they need no lock.
+case $CMD in
+    list)
+        check_mount
+        list
+        exit 0 ;;
+    diff)
+        check_mount
+        command -v "$RSYNC" >/dev/null || die "rsync not found: $RSYNC"
+        do_diff
+        exit 0 ;;
+esac
 
 # Hold an flock(2) lock on fd 9 for the life of the script (and of rsync,
 # which inherits it). perl takes the lock on the shell's open file; the lock
@@ -482,7 +540,7 @@ perl -MFcntl=:flock -e 'open(my $fh, ">&=", 9) or exit 2;
 
 check_mount
 
-if [[ $MODE == check ]]; then
+if [[ $CMD == check ]]; then
     check_target && exit 0 || exit 1
 fi
 
@@ -497,7 +555,7 @@ fi
 
 ((EUID == 0)) || log "warning: not running as root; ownership will not be preserved"
 
-if [[ $MODE == backup ]]; then
+if [[ $CMD == backup ]]; then
     check_sources
     do_backup
 fi
