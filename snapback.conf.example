@@ -1,0 +1,3 @@
+MOUNT_POINT=/mnt/backupdrive                # the NFS mount point
+BACKUP_ROOT=/mnt/backupdrive/snapshots/ThisMachine
+SOURCES=( /etc /home )
