@@ -5,9 +5,16 @@
 /home/*/.cache/
 /home/*/.local/share/Trash/
 
+/home/*/.thunderbird
+/home/*/.mozilla/firefox/
+/home/*/.config/chromium/
+
 /home/*/.arduino15/
 /home/*/Downloads/
 /home/*/VirtualBox VMs/
+
++ /home/*/git/local/
+/home/*/git/
 
 # anywhere
 node_modules/
